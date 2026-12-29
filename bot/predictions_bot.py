@@ -23,7 +23,7 @@ USER_AGENT = "meridian-oracle-bot"
 API_TIMEOUT = 30
 MIN_PRICE = Decimal(os.environ.get("MIN_PRICE", "0.955"))
 MAX_PRICE = Decimal(os.environ.get("MAX_PRICE", "0.992"))
-TICKET_FRAC = Decimal(os.environ.get("TICKET_FRAC", "0.02"))
+TICKET_FRAC = Decimal(os.environ.get("TICKET_FRAC", "0.03"))
 DEPLOY_FRAC = Decimal(os.environ.get("DEPLOY_FRAC", "0.60"))
 MAX_POSITIONS = int(os.environ.get("MAX_POSITIONS", "14"))
 POLL_SEC = int(os.environ.get("POLL_SEC", "1800"))
@@ -46,7 +46,7 @@ END_BEFORE = parse_timestamp(os.environ.get("END_BEFORE", "2027-01-01T05:00:00Z"
 class Candidate:
     symbol: str
     event_id: str
-    ask: Decimal
+    buy_price: Decimal
     min_qty: Decimal
     qty_increment: Decimal
     price_increment: Decimal
@@ -173,26 +173,34 @@ def build_candidates(
         if ends_at > END_BEFORE:
             continue
 
-        raw_ask = market.get("ask")
-        if raw_ask is None or raw_ask == "":
+        outcome_side = instrument.get("outcome_side")
+        if outcome_side == "yes":
+            raw_price = market.get("ask")
+        elif outcome_side == "no":
+            raw_price = market.get("bid")
+        else:
+            continue
+        if raw_price is None or raw_price == "":
             continue
         try:
-            ask = Decimal(str(raw_ask))
+            buy_price = Decimal(str(raw_price))
+            if outcome_side == "no":
+                buy_price = Decimal("1") - buy_price
             min_qty = instrument_decimal(instrument, "min_qty", "5")
             qty_increment = instrument_decimal(instrument, "qty_increment", "0.01")
             price_increment = instrument_decimal(instrument, "price_increment", "0.001")
-            if not ask.is_finite() or not MIN_PRICE <= ask <= MAX_PRICE:
+            if not buy_price.is_finite() or not MIN_PRICE <= buy_price <= MAX_PRICE:
                 continue
-            if ask % price_increment != 0:
+            if buy_price % price_increment != 0:
                 continue
         except (InvalidOperation, ValueError):
             continue
 
         event_id = str(instrument.get("event_id") or f"symbol:{symbol}")
         candidates.append(
-            Candidate(symbol, event_id, ask, min_qty, qty_increment, price_increment)
+            Candidate(symbol, event_id, buy_price, min_qty, qty_increment, price_increment)
         )
-    candidates.sort(key=lambda candidate: candidate.ask, reverse=True)
+    candidates.sort(key=lambda candidate: candidate.buy_price, reverse=True)
     return candidates
 
 
@@ -219,7 +227,7 @@ def format_price(price: Decimal, increment: Decimal) -> str:
 
 
 def order_qty(notional: Decimal, candidate: Candidate) -> Decimal:
-    units = (notional / candidate.ask / candidate.qty_increment).to_integral_value(
+    units = (notional / candidate.buy_price / candidate.qty_increment).to_integral_value(
         rounding=ROUND_FLOOR
     )
     return (units * candidate.qty_increment).quantize(QTY_PLACES)
@@ -250,7 +258,7 @@ def place_orders(
         attempted_order = True
 
         client_order_id = order_ids.next()
-        limit_price = format_price(candidate.ask, candidate.price_increment)
+        limit_price = format_price(candidate.buy_price, candidate.price_increment)
         payload = {
             "client_order_id": client_order_id,
             "symbol": candidate.symbol,
@@ -269,7 +277,7 @@ def place_orders(
                 f"body={exc.body}"
             )
             continue
-        room -= qty * candidate.ask
+        room -= qty * candidate.buy_price
         orders_placed += 1
         log(
             f"order placed symbol={candidate.symbol} qty={qty:.2f} "
