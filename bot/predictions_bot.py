@@ -23,6 +23,7 @@ USER_AGENT = "meridian-oracle-bot"
 API_TIMEOUT = 30
 MIN_PRICE = Decimal(os.environ.get("MIN_PRICE", "0.955"))
 MAX_PRICE = Decimal(os.environ.get("MAX_PRICE", "0.992"))
+SLIPPAGE = Decimal(os.environ.get("SLIPPAGE", "0.02"))
 TICKET_FRAC = Decimal(os.environ.get("TICKET_FRAC", "0.03"))
 DEPLOY_FRAC = Decimal(os.environ.get("DEPLOY_FRAC", "0.60"))
 MAX_POSITIONS = int(os.environ.get("MAX_POSITIONS", "14"))
@@ -50,6 +51,7 @@ class Candidate:
     min_qty: Decimal
     qty_increment: Decimal
     price_increment: Decimal
+    held_notional: Decimal = Decimal("0")
 
 
 class ApiHttpError(RuntimeError):
@@ -156,13 +158,13 @@ def instrument_decimal(instrument: dict[str, Any], field: str, default: str) -> 
 
 
 def build_candidates(
-    api_key: str, held_symbols: set[str]
+    api_key: str, held_notionals: dict[str, Decimal]
 ) -> list[Candidate]:
     """Fetch quotes and retain eligible near-certain favourites."""
     candidates: list[Candidate] = []
     for instrument in open_instruments(api_key):
         symbol = str(instrument.get("symbol") or "")
-        if not symbol or symbol in held_symbols or not instrument.get("tradable"):
+        if not symbol or not instrument.get("tradable"):
             continue
         market_path = f"/v1/assets/prediction/{quote(symbol, safe='')}/market"
         market = api_json(market_path, api_key)
@@ -198,23 +200,36 @@ def build_candidates(
 
         event_id = str(instrument.get("event_id") or f"symbol:{symbol}")
         candidates.append(
-            Candidate(symbol, event_id, buy_price, min_qty, qty_increment, price_increment)
+            Candidate(
+                symbol,
+                event_id,
+                buy_price,
+                min_qty,
+                qty_increment,
+                price_increment,
+                held_notionals.get(symbol, Decimal("0")),
+            )
         )
     candidates.sort(key=lambda candidate: candidate.buy_price, reverse=True)
     return candidates
 
 
 def select_candidates(
-    candidates: list[Candidate], held_events: set[str]
+    candidates: list[Candidate], held_events: set[str], equity: Decimal
 ) -> list[Candidate]:
-    """Select at most one new contract per event."""
+    """Select at most one new contract per event and top up held positions."""
     picks: list[Candidate] = []
     used_events = set(held_events)
+    ticket = TICKET_FRAC * equity
     for candidate in candidates:
-        if candidate.event_id in used_events:
+        if candidate.held_notional >= ticket:
+            continue
+        is_held = candidate.held_notional > 0
+        if not is_held and candidate.event_id in used_events:
             continue
         picks.append(candidate)
-        used_events.add(candidate.event_id)
+        if not is_held:
+            used_events.add(candidate.event_id)
         if len(picks) >= MAX_POSITIONS:
             break
     return picks
@@ -249,7 +264,9 @@ def place_orders(
     for candidate in picks:
         if room <= 0:
             break
-        notional = min(ticket, room)
+        notional = min(ticket - candidate.held_notional, room)
+        if notional <= 0:
+            continue
         qty = order_qty(notional, candidate)
         if qty < candidate.min_qty:
             continue
@@ -258,7 +275,13 @@ def place_orders(
         attempted_order = True
 
         client_order_id = order_ids.next()
-        limit_price = format_price(candidate.buy_price, candidate.price_increment)
+        buffered_price = min(candidate.buy_price + SLIPPAGE, Decimal("0.999"))
+        limit_units = (buffered_price / candidate.price_increment).to_integral_value(
+            rounding=ROUND_FLOOR
+        )
+        limit_price = format_price(
+            limit_units * candidate.price_increment, candidate.price_increment
+        )
         payload = {
             "client_order_id": client_order_id,
             "symbol": candidate.symbol,
@@ -288,12 +311,15 @@ def place_orders(
 
 def run_cycle(api_key: str, order_ids: ClientOrderIds) -> None:
     equity, deployed, positions = read_portfolio(api_key)
-    held_symbols = {str(item.get("symbol") or "") for item in positions}
+    held_notionals = {
+        str(item.get("symbol") or ""): Decimal(str(item.get("market_value") or "0"))
+        for item in positions
+    }
     held_events = {
         str(item["event_id"]) for item in positions if item.get("event_id") is not None
     }
-    candidates = build_candidates(api_key, held_symbols)
-    picks = select_candidates(candidates, held_events)
+    candidates = build_candidates(api_key, held_notionals)
+    picks = select_candidates(candidates, held_events, equity)
     orders_placed = place_orders(picks, equity, deployed, api_key, order_ids)
     log(
         f"cycle summary equity={equity:.2f} deployed={deployed:.2f} "
